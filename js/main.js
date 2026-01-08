@@ -1,1428 +1,541 @@
-var Tegaki = {
-  VERSION: '0.9.4',
-  
-  startTimeStamp: 0,
-  
-  bg: null,
-  canvas: null,
-  ctx: null,
-  layers: [],
-  
-  layersCnt: null,
-  canvasCnt: null,
-  
-  ghostBuffer: null,
-  blendBuffer: null,
-  ghostBuffer32: null,
-  blendBuffer32: null,
-  
-  activeLayer: null,
-  
-  layerCounter: 0,
-  selectedLayers: new Set(),
-  
-  activePointerId: 0,
-  activePointerIsPen: false,
-  
-  isPainting: false,
-  
-  offsetX: 0,
-  offsetY: 0,
-  
-  zoomLevel: 0,
-  zoomFactor: 1.0,
-  zoomFactorList: [0.5, 1.0, 2.0, 4.0, 8.0, 16.0],
-  zoomBaseLevel: 1,
-  
-  hasCustomCanvas: false,
-  
-  TWOPI: 2 * Math.PI,
-  
-  toolList: [
-    TegakiPencil,
-    TegakiPen,
-    TegakiAirbrush,
-    TegakiBucket,
-    TegakiTone,
-    TegakiPipette,
-    TegakiBlur,
-    TegakiEraser
-  ],
-  
-  tools: {},
-  
-  tool: null,
-  
-  colorPaletteId: 0,
-  
-  toolColor: '#000000',
-  defaultTool: 'pencil',
-  
-  bgColor: '#ffffff',
-  maxSize: 64,
-  maxLayers: 25,
-  baseWidth: 0,
-  baseHeight: 0,
-  
-  replayRecorder: null,
-  replayViewer: null,
-  
-  onDoneCb: null,
-  onCancelCb: null,
-  
-  replayMode: false,
-  
-  saveReplay: false,
-  
-  open: function(opts = {}) {
-    var self = Tegaki;
-    
-    if (self.bg) {
-      if (self.replayMode !== (opts.replayMode ? true : false)) {
-        self.destroy();
-      }
-      else {
-        self.resume();
-        return;
-      }
-    }
-    
-    self.startTimeStamp = Date.now();
-    
-    if (opts.bgColor) {
-      self.bgColor = opts.bgColor;
-    }
-    
-    self.hasCustomCanvas = false;
-    
-    self.saveReplay = !!opts.saveReplay;
-    self.replayMode = !!opts.replayMode;
-    
-    self.onDoneCb = opts.onDone;
-    self.onCancelCb = opts.onCancel;
-    
-    self.baseWidth = opts.width || 0;
-    self.baseHeight = opts.height || 0;
-    
-    self.createTools();
-    
-    self.initKeybinds();
-    
-    [self.bg, self.canvasCnt, self.layersCnt] = TegakiUI.buildUI();
-    
-    document.body.appendChild(self.bg);
-    document.body.classList.add('tegaki-backdrop');
-    
-    if (!self.replayMode) {
-      self.init();
-      
-      self.setTool(self.defaultTool);
-      
-      if (self.saveReplay) {
-        self.replayRecorder = new TegakiReplayRecorder();
-        self.replayRecorder.start();
-      }
-    }
-    else {
-      TegakiUI.setReplayMode(true);
-      
-      self.replayViewer = new TegakiReplayViewer();
-      
-      if (opts.replayURL) {
-        self.loadReplayFromURL(opts.replayURL);
-      }
-    }
-  },
-  
-  init: function() {
-    var self = Tegaki;
-    
-    self.createCanvas();
-    
-    self.updateLayersCntSize();
-    
-    self.createBuffers();
-    
-    self.updatePosOffset();
-    
-    self.resetLayers();
-    
-    TegakiCursor.init(self.baseWidth, self.baseHeight);
-    
-    self.bindGlobalEvents();
-    
-    TegakiUI.updateUndoRedo(0, 0);
-    TegakiUI.updateZoomLevel();
-  },
-  
-  initFromReplay: function() {
-    var self, r;
-    
-    self = Tegaki;
-    r = self.replayViewer;
-    
-    self.initToolsFromReplay();
-    
-    self.baseWidth = r.canvasWidth;
-    self.baseHeight = r.canvasHeight;
-    self.bgColor = $T.RgbToHex(...r.bgColor);
-    
-    self.toolColor = $T.RgbToHex(...r.toolColor);
-  },
-  
-  initToolsFromReplay: function() {
-    var self, r, name, tool, rTool, prop, props;
-    
-    self = Tegaki;
-    r = self.replayViewer;
-    
-    for (name in self.tools) {
-      tool = self.tools[name];
-      
-      if (tool.id === r.toolId) {
-        self.defaultTool = name;
-      }
-      
-      rTool = r.toolMap[tool.id];
-      
-      props = ['step', 'size', 'alpha', 'flow', 'tipId'];
-      
-      for (prop of props) {
-        if (rTool[prop] !== undefined) {
-          tool[prop] = rTool[prop];
-        }
-      }
-      
-      props = [
-        'sizeDynamicsEnabled', 'alphaDynamicsEnabled', 'flowDynamicsEnabled',
-        'usePreserveAlpha'
-      ];
-      
-      for (prop of props) {
-        if (rTool[prop] !== undefined) {
-          tool[prop] = !!rTool[prop];
-        }
-      }
-    }
-  },
-  
-  resetLayers: function() {
-    var i, len;
-    
-    if (Tegaki.layers.length) {
-      for (i = 0, len = Tegaki.layers.length; i < len; ++i) {
-        Tegaki.layersCnt.removeChild(Tegaki.layers[i].canvas);
-      }
-      
-      Tegaki.layers = [];
-      Tegaki.layerCounter = 0;
-      
-      TegakiUI.updateLayersGridClear();
-    }
-    
-    TegakiLayers.addLayer();
-    TegakiLayers.setActiveLayer(0);
-  },
-  
-  createCanvas: function() {
-    var canvas, self = Tegaki;
-    
-    canvas = $T.el('canvas');
-    canvas.id = 'tegaki-canvas';
-    canvas.width = self.baseWidth;
-    canvas.height = self.baseHeight;
-    
-    self.canvas = canvas;
-    
-    self.ctx = canvas.getContext('2d');
-    self.ctx.fillStyle = self.bgColor;
-    self.ctx.fillRect(0, 0, self.baseWidth, self.baseHeight);
-    
-    self.layersCnt.appendChild(canvas);
-  },
-  
-  createTools: function() {
-    var klass, tool;
-    
-    for (klass of Tegaki.toolList) {
-      tool = new klass();
-      Tegaki.tools[tool.name] = tool;
-    }
-  },
-  
-  bindGlobalEvents: function() {
-    var self = Tegaki;
-    
-    if (!self.replayMode) {
-      let cursorNode = TegakiCursor.getCanvas();
-      $T.on(cursorNode, 'pointermove', self.onPointerMove);
-      $T.on(cursorNode, 'pointerdown', self.onPointerDown);
-      $T.on(cursorNode, 'pointerout', self.onPointerOut);
-      
-      $T.on(document, 'pointerup', self.onPointerUp);
-      $T.on(document, 'pointercancel', self.onPointerUp);
-      
-      $T.on(document, 'keydown', TegakiKeybinds.resolve);
-      
-      $T.on(window, 'beforeunload', Tegaki.onTabClose);
-    }
-    else {
-      $T.on(document, 'visibilitychange', Tegaki.onVisibilityChange);
-    }
-    
-    $T.on(self.bg, 'contextmenu', self.onDummy);
-    $T.on(window, 'resize', self.onWindowResized);
-    $T.on(window, 'scroll', self.updatePosOffset);
-  },
-  
-  unBindGlobalEvents: function() {
-    var self = Tegaki;
-    
-    if (!self.replayMode) {
-      let cursorNode = TegakiCursor.getCanvas();
-      $T.off(cursorNode, 'pointermove', self.onPointerMove);
-      $T.off(cursorNode, 'pointerdown', self.onPointerDown);
-      $T.off(cursorNode, 'pointerout', self.onPointerOut);
-      
-      $T.off(document, 'pointerup', self.onPointerUp);
-      $T.off(document, 'pointercancel', self.onPointerUp);
-      
-      $T.off(document, 'keydown', TegakiKeybinds.resolve);
-      
-      $T.off(window, 'beforeunload', Tegaki.onTabClose);
-    }
-    else {
-      $T.off(document, 'visibilitychange', Tegaki.onVisibilityChange);
-    }
-    
-    $T.off(self.bg, 'contextmenu', self.onDummy);
-    $T.off(window, 'resize', self.onWindowResized);
-    $T.off(window, 'scroll', self.updatePosOffset);
-  },
-  
-  createBuffers() {
-    Tegaki.ghostBuffer = new ImageData(Tegaki.baseWidth, Tegaki.baseHeight);
-    Tegaki.blendBuffer = new ImageData(Tegaki.baseWidth, Tegaki.baseHeight);
-    Tegaki.ghostBuffer32 = new Uint32Array(Tegaki.ghostBuffer.data.buffer);
-    Tegaki.blendBuffer32 = new Uint32Array(Tegaki.blendBuffer.data.buffer);
-  },
-  
-  clearBuffers() {
-    Tegaki.ghostBuffer32.fill(0);
-    Tegaki.blendBuffer32.fill(0);
-  },
-  
-  destroyBuffers() {
-    Tegaki.ghostBuffer = null;
-    Tegaki.blendBuffer = null;
-    Tegaki.ghostBuffer32 = null;
-    Tegaki.blendBuffer32 = null;
-  },
-  
-  disableSmoothing: function(ctx) {
-    ctx.mozImageSmoothingEnabled = false;
-    ctx.webkitImageSmoothingEnabled = false;
-    ctx.msImageSmoothingEnabled = false;
-    ctx.imageSmoothingEnabled = false;
-  },
-  
-  updateLayersCntSize: function() {
-    var style = Tegaki.layersCnt.style;
-    
-    style.width = Tegaki.baseWidth + 'px';
-    style.height = Tegaki.baseHeight + 'px';
-  },
-  
-  onTabClose: function(e) {
-    e.preventDefault();
-    e.returnValue = '';
-  },
-  
-  onVisibilityChange: function(e) {
-    if (!Tegaki.replayMode) {
-      return;
-    }
-    
-    if (document.visibilityState === 'visible') {
-      if (Tegaki.replayViewer.autoPaused) {
-        Tegaki.replayViewer.play();
-      }
-    }
-    else {
-      if (Tegaki.replayViewer.playing) {
-        Tegaki.replayViewer.autoPause();
-      }
-    }
-  },
-  
-  onWindowResized: function() {
-    Tegaki.updatePosOffset();
-    TegakiCursor.updateCanvasSize();
-  },
-  
-  initKeybinds: function() {
-    var cls, tool;
-    
-    if (Tegaki.replayMode) {
-      return;
-    }
-    
-    TegakiKeybinds.bind('ctrl+z', TegakiHistory, 'undo', 'undo', 'Ctrl+Z');
-    TegakiKeybinds.bind('ctrl+y', TegakiHistory, 'redo', 'redo', 'Ctrl+Y');
-    
-    TegakiKeybinds.bind('+', Tegaki, 'setToolSizeUp', 'toolSize', 'Numpad +/-');
-    TegakiKeybinds.bind('-', Tegaki, 'setToolSizeDown');
-    
-    for (tool in Tegaki.tools) {
-      cls = Tegaki.tools[tool];
-      
-      if (cls.keybind) {
-        TegakiKeybinds.bind(cls.keybind, cls, 'set');
-      }
-    }
-  },
-  
-  getPointerPos: function(e, axis) {
-    if (axis === 0) {
-      return 0 | ((
-        e.clientX
-          + window.pageXOffset
-          + Tegaki.canvasCnt.scrollLeft
-          - Tegaki.offsetX
-        ) / Tegaki.zoomFactor);
-    }
-    else {
-      return 0 | ((
-        e.clientY
-          + window.pageYOffset
-          + Tegaki.canvasCnt.scrollTop
-          - Tegaki.offsetY
-        ) / Tegaki.zoomFactor);
-    }
-  },
-  
-  resume: function() {
-    if (Tegaki.saveReplay) {
-      Tegaki.replayRecorder.start();
-    }
-    
-    Tegaki.bg.classList.remove('tegaki-hidden');
-    document.body.classList.add('tegaki-backdrop');
-    Tegaki.setZoom(0);
-    Tegaki.updateLayersCntSize();
-    Tegaki.updatePosOffset();
-    TegakiCursor.updateCanvasSize();
-    Tegaki.bindGlobalEvents();
-  },
-  
-  hide: function() {
-    if (Tegaki.saveReplay) {
-      Tegaki.replayRecorder.stop();
-    }
-    
-    Tegaki.bg.classList.add('tegaki-hidden');
-    document.body.classList.remove('tegaki-backdrop');
-    Tegaki.unBindGlobalEvents();
-  },
-  
-  destroy: function() {
-    Tegaki.unBindGlobalEvents();
-    
-    TegakiKeybinds.clear();
-    
-    TegakiHistory.clear();
-    
-    Tegaki.bg.parentNode.removeChild(Tegaki.bg);
-    
-    document.body.classList.remove('tegaki-backdrop');
-    
-    Tegaki.startTimeStamp = 0;
-    
-    Tegaki.bg = null;
-    Tegaki.canvasCnt = null;
-    Tegaki.layersCnt = null;
-    Tegaki.canvas = null;
-    Tegaki.ctx = null;
-    Tegaki.layers = [];
-    Tegaki.layerCounter = 0;
-    Tegaki.zoomLevel = 0;
-    Tegaki.zoomFactor = 1.0;
-    Tegaki.activeLayer = null;
-    
-    Tegaki.tool = null;
-    
-    TegakiCursor.destroy();
-    
-    Tegaki.replayRecorder = null;
-    Tegaki.replayViewer = null;
-    
-    Tegaki.destroyBuffers();
-  },
-  
-  flatten: function(ctx) {
-    var i, layer, canvas, len;
-    
-    if (!ctx) {
-      canvas = $T.el('canvas');
-      ctx = canvas.getContext('2d');
-    }
-    else {
-      canvas = ctx.canvas;
-    }
-    
-    canvas.width = Tegaki.canvas.width;
-    canvas.height = Tegaki.canvas.height;
-    
-    ctx.drawImage(Tegaki.canvas, 0, 0);
-    
-    for (i = 0, len = Tegaki.layers.length; i < len; ++i) {
-      layer = Tegaki.layers[i];
-      
-      if (!layer.visible) {
-        continue;
-      }
-      
-      ctx.globalAlpha = layer.alpha;
-      ctx.drawImage(layer.canvas, 0, 0);
-    }
-    
-    return canvas;
-  },
-  
-  onReplayLoaded: function() {
-    TegakiUI.clearMsg();
-    Tegaki.initFromReplay();
-    Tegaki.init();
-    Tegaki.setTool(Tegaki.defaultTool);
-    TegakiUI.updateReplayControls();
-    TegakiUI.updateReplayTime(true);
-    TegakiUI.enableReplayControls(true);
-    Tegaki.replayViewer.play();
-  },
-  
-  onReplayGaplessClick: function() {
-    Tegaki.replayViewer.toggleGapless();
-    TegakiUI.updateReplayGapless();
-  },
-  
-  onReplayPlayPauseClick: function() {
-    Tegaki.replayViewer.togglePlayPause();
-  },
-  
-  onReplayRewindClick: function() {
-    Tegaki.replayViewer.rewind();
-  },
-  
-  onReplaySlowDownClick: function() {
-    Tegaki.replayViewer.slowDown();
-    TegakiUI.updateReplaySpeed();
-  },
-  
-  onReplaySpeedUpClick: function() {
-    Tegaki.replayViewer.speedUp();
-    TegakiUI.updateReplaySpeed();
-  },
-  
-  onReplayTimeChanged: function() {
-    TegakiUI.updateReplayTime();
-  },
-  
-  onReplayPlayPauseChanged: function() {
-    TegakiUI.updateReplayPlayPause();
-  },
-  
-  onReplayReset: function() {
-    Tegaki.initFromReplay();
-    Tegaki.setTool(Tegaki.defaultTool);
-    Tegaki.resizeCanvas(Tegaki.baseWidth, Tegaki.baseHeight);
-    TegakiUI.updateReplayControls();
-    TegakiUI.updateReplayTime();
-  },
-  
-  onMainColorClick: function(e) {
-    var el;
-    e.preventDefault();
-    el = $T.id('tegaki-colorpicker');
-    el.click();
-  },
-  
-  onPaletteColorClick: function(e) {
-    if (e.button === 2) {
-      this.style.backgroundColor = Tegaki.toolColor;
-      this.setAttribute('data-color', Tegaki.toolColor);
-    }
-    else if (e.button === 0) {
-      Tegaki.setToolColor(this.getAttribute('data-color'));
-    }
-  },
-  
-  onColorPicked: function(e) {
-    $T.id('tegaki-color').style.backgroundColor = this.value;
-    Tegaki.setToolColor(this.value);
-  },
-  
-  onSwitchPaletteClick: function(e) {
-    var id;
-    
-    if (e.target.hasAttribute('data-prev')) {
-      id = Tegaki.colorPaletteId - 1;
-    }
-    else {
-      id = Tegaki.colorPaletteId + 1;
-    }
-    
-    Tegaki.setColorPalette(id);
-  },
-  
-  setColorPalette: function(id) {
-    if (id < 0 || id >= TegakiColorPalettes.length) {
-      return;
-    }
-    
-    Tegaki.colorPaletteId = id;
-    TegakiUI.updateColorPalette();
-  },
-  
-  setToolSizeUp: function() {
-    Tegaki.setToolSize(Tegaki.tool.size + 1);
-  },
-  
-  setToolSizeDown: function() {
-    Tegaki.setToolSize(Tegaki.tool.size - 1);
-  },
-  
-  setToolSize: function(size) {
-    if (size > 0 && size <= Tegaki.maxSize) {
-      Tegaki.tool.setSize(size);
-      Tegaki.updateCursorStatus();
-      Tegaki.recordEvent(TegakiEventSetToolSize, performance.now(), size);
-      TegakiUI.updateToolSize();
-    }
-  },
-  
-  setToolAlpha: function(alpha) {
-    alpha = Math.fround(alpha);
-    
-    if (alpha >= 0.0 && alpha <= 1.0) {
-      Tegaki.tool.setAlpha(alpha);
-      Tegaki.recordEvent(TegakiEventSetToolAlpha, performance.now(), alpha);
-      TegakiUI.updateToolAlpha();
-    }
-  },
-  
-  setToolFlow: function(flow) {
-    flow = Math.fround(flow);
-    
-    if (flow >= 0.0 && flow <= 1.0) {
-      Tegaki.tool.setFlow(flow);
-      Tegaki.recordEvent(TegakiEventSetToolFlow, performance.now(), flow);
-      TegakiUI.updateToolFlow();
-    }
-  },
-  
-  setToolColor: function(color) {
-    Tegaki.toolColor = color;
-    $T.id('tegaki-color').style.backgroundColor = color;
-    $T.id('tegaki-colorpicker').value = color;
-    Tegaki.tool.setColor(color);
-    Tegaki.recordEvent(TegakiEventSetColor, performance.now(), Tegaki.tool.rgb);
-  },
-  
-  setToolColorRGB: function(r, g, b) {
-    Tegaki.setToolColor($T.RgbToHex(r, g, b));
-  },
-  
-  setTool: function(tool) {
-    Tegaki.tools[tool].set();
-  },
-  
-  setToolById: function(id) {
-    var tool;
-    
-    for (tool in Tegaki.tools) {
-      if (Tegaki.tools[tool].id === id) {
-        Tegaki.setTool(tool);
-        return;
-      }
-    }
-  },
-  
-  setZoom: function(level) {
-    var idx;
-    
-    idx = level + Tegaki.zoomBaseLevel;
-    
-    if (idx >= Tegaki.zoomFactorList.length || idx < 0 || !Tegaki.canvas) {
-      return;
-    }
-    
-    Tegaki.zoomLevel = level;
-    Tegaki.zoomFactor = Tegaki.zoomFactorList[idx];
-    
-    TegakiUI.updateZoomLevel();
-    
-    Tegaki.layersCnt.style.width = Math.ceil(Tegaki.baseWidth * Tegaki.zoomFactor) + 'px';
-    Tegaki.layersCnt.style.height = Math.ceil(Tegaki.baseHeight * Tegaki.zoomFactor) + 'px';
-    
-    Tegaki.updateCursorStatus();
-    Tegaki.updatePosOffset();
-  },
-  
-  onZoomChange: function() {
-    if (this.hasAttribute('data-in')) {
-      Tegaki.setZoom(Tegaki.zoomLevel + 1);
-    }
-    else {
-      Tegaki.setZoom(Tegaki.zoomLevel - 1);
-    }
-    
-    TegakiCursor.updateCanvasSize();
-  },
-  
-  onNewClick: function() {
-    var width, height, tmp, self = Tegaki;
-    
-    width = prompt(TegakiStrings.promptWidth, self.canvas.width);
-    
-    if (!width) { return; }
-    
-    height = prompt(TegakiStrings.promptHeight, self.canvas.height);
-    
-    if (!height) { return; }
-    
-    width = +width;
-    height = +height;
-    
-    if (width < 1 || height < 1) {
-      TegakiUI.printMsg(TegakiStrings.badDimensions);
-      return;
-    }
-    
-    tmp = {};
-    self.copyContextState(self.activeLayer.ctx, tmp);
-    self.resizeCanvas(width, height);
-    self.copyContextState(tmp, self.activeLayer.ctx);
-    
-    self.setZoom(0);
-    TegakiHistory.clear();
-    
-    TegakiUI.updateLayerPreviewSize();
-    
-    self.startTimeStamp = Date.now();
-    
-    if (self.saveReplay) {
-      self.createTools();
-      self.setTool(self.defaultTool);
-      self.replayRecorder = new TegakiReplayRecorder();
-      self.replayRecorder.start();
-    }
-  },
-  
-  onOpenClick: function() {
-    var el, tainted;
-    
-    tainted = TegakiHistory.undoStack[0] || TegakiHistory.redoStack[0];
-    
-    if (tainted || Tegaki.saveReplay) {
-      if (!confirm(TegakiStrings.confirmChangeCanvas)) {
-        return;
-      }
-    }
-    
-    el = $T.id('tegaki-filepicker');
-    el.click();
-  },
-  
-  loadReplayFromFile: function() {
-    Tegaki.replayViewer.debugLoadLocal();
-  },
-  
-  loadReplayFromURL: function(url) {
-    TegakiUI.printMsg(TegakiStrings.loadingReplay, 0);
-    Tegaki.replayViewer.loadFromURL(url);
-  },
-  
-  onExportClick: function() {
-    Tegaki.flatten().toBlob(function(b) {
-      var el = $T.el('a');
-      el.className = 'tegaki-hidden';
-      el.download = $T.generateFilename() + '.png';
-      el.href = URL.createObjectURL(b);
-      Tegaki.bg.appendChild(el);
-      el.click();
-      Tegaki.bg.removeChild(el);
-    }, 'image/png');
-  },
-  
-  onUndoClick: function() {
-    TegakiHistory.undo();
-  },
-  
-  onRedoClick: function() {
-    TegakiHistory.redo();
-  },
-  
-  onHistoryChange: function(undoSize, redoSize, type = 0) {
-    TegakiUI.updateUndoRedo(undoSize, redoSize);
-    
-    if (type === -1) {
-      Tegaki.recordEvent(TegakiEventUndo, performance.now());
-    }
-    else if (type === 1) {
-      Tegaki.recordEvent(TegakiEventRedo, performance.now());
-    }
-  },
-  
-  onDoneClick: function() {
-    Tegaki.hide();
-    Tegaki.onDoneCb();
-  },
-  
-  onCancelClick: function() {
-    if (!confirm(TegakiStrings.confirmCancel)) {
-      return;
-    }
-    
-    Tegaki.destroy();
-    Tegaki.onCancelCb();
-  },
-  
-  onCloseViewerClick: function() {
-    Tegaki.replayViewer.destroy();
-    Tegaki.destroy();
-  },
-  
-  onToolSizeChange: function() {
-    var val = +this.value;
-    
-    if (val < 1) {
-      val = 1;
-    }
-    else if (val > Tegaki.maxSize) {
-      val = Tegaki.maxSize;
-    }
-    
-    Tegaki.setToolSize(val);
-  },
-  
-  onToolAlphaChange: function(e) {
-    var val = +this.value;
-    
-    val = val / 100;
-    
-    if (val < 0.0) {
-      val = 0.0;
-    }
-    else if (val > 1.0) {
-      val = 1.0;
-    }
-    
-    Tegaki.setToolAlpha(val);
-  },
-  
-  onToolFlowChange: function(e) {
-    var val = +this.value;
-    
-    val = val / 100;
-    
-    if (val < 0.0) {
-      val = 0.0;
-    }
-    else if (val > 1.0) {
-      val = 1.0;
-    }
-    
-    Tegaki.setToolFlow(val);
-  },
-  
-  onToolPressureSizeClick: function(e) {
-    if (!Tegaki.tool.useSizeDynamics) {
-      return;
-    }
-    
-    Tegaki.setToolSizeDynamics(!Tegaki.tool.sizeDynamicsEnabled);
-  },
-  
-  setToolSizeDynamics: function(flag) {
-    Tegaki.tool.setSizeDynamics(flag);
-    TegakiUI.updateToolDynamics();
-    Tegaki.recordEvent(TegakiEventSetToolSizeDynamics, performance.now(), +flag);
-  },
-  
-  onToolPressureAlphaClick: function(e) {
-    if (!Tegaki.tool.useAlphaDynamics) {
-      return;
-    }
-    
-    Tegaki.setToolAlphaDynamics(!Tegaki.tool.alphaDynamicsEnabled);
-  },
-  
-  setToolAlphaDynamics: function(flag) {
-    Tegaki.tool.setAlphaDynamics(flag);
-    TegakiUI.updateToolDynamics();
-    Tegaki.recordEvent(TegakiEventSetToolAlphaDynamics, performance.now(), +flag);
-  },
-  
-  onToolPressureFlowClick: function(e) {
-    if (!Tegaki.tool.useFlowDynamics) {
-      return;
-    }
-    
-    Tegaki.setToolFlowDynamics(!Tegaki.tool.flowDynamicsEnabled);
-  },
-  
-  setToolFlowDynamics: function(flag) {
-    Tegaki.tool.setFlowDynamics(flag);
-    TegakiUI.updateToolDynamics();
-    Tegaki.recordEvent(TegakiEventSetToolFlowDynamics, performance.now(), +flag);
-  },
-  
-  onToolPreserveAlphaClick: function(e) {
-    if (!Tegaki.tool.usePreserveAlpha) {
-      return;
-    }
-    
-    Tegaki.setToolPreserveAlpha(!Tegaki.tool.preserveAlphaEnabled);
-  },
-  
-  setToolPreserveAlpha: function(flag) {
-    Tegaki.tool.setPreserveAlpha(flag);
-    TegakiUI.updateToolPreserveAlpha();
-    Tegaki.recordEvent(TegakiEventPreserveAlpha, performance.now(), +flag);
-  },
-  
-  onToolTipClick: function(e) {
-    var tipId = +e.target.getAttribute('data-id');
-    
-    if (tipId !== Tegaki.tool.tipId) {
-      Tegaki.setToolTip(tipId);
-    }
-  },
-  
-  setToolTip: function(id) {
-    Tegaki.tool.setTip(id);
-    TegakiUI.updateToolShape();
-    Tegaki.recordEvent(TegakiEventSetToolTip, performance.now(), id);
-  },
-  
-  onLayerSelectorClick: function(e) {
-    var id = +this.getAttribute('data-id');
-    
-    if (!id || e.target.classList.contains('tegaki-ui-cb')) {
-      return;
-    }
-    
-    if (e.ctrlKey) {
-      Tegaki.toggleSelectedLayer(id);
-    }
-    else {
-      Tegaki.setActiveLayer(id);
-    }
-  },
-  
-  toggleSelectedLayer: function(id) {
-    TegakiLayers.selectedLayersToggle(id);
-    Tegaki.recordEvent(TegakiEventToggleLayerSelection, performance.now(), id);
-  },
-  
-  setActiveLayer: function(id) {
-    TegakiLayers.setActiveLayer(id);
-    Tegaki.recordEvent(TegakiEventSetActiveLayer, performance.now(), id);
-  },
-  
-  onLayerAlphaDragStart: function(e) {
-    TegakiUI.setupDragLabel(e, Tegaki.onLayerAlphaDragMove);
-  },
-  
-  onLayerAlphaDragMove: function(delta) {
-    var val;
-    
-    if (!delta) {
-      return;
-    }
-    
-    val = Tegaki.activeLayer.alpha + delta / 100 ;
-    
-    if (val < 0.0) {
-      val = 0.0;
-    }
-    else if (val > 1.0) {
-      val = 1.0;
-    }
-    
-    Tegaki.setSelectedLayersAlpha(val);
-  },
-  
-  onLayerAlphaChange: function() {
-    var val = +this.value;
-    
-    val = val / 100;
-    
-    if (val < 0.0) {
-      val = 0.0;
-    }
-    else if (val > 1.0) {
-      val = 1.0;
-    }
-    
-    Tegaki.setSelectedLayersAlpha(val);
-  },
-  
-  setSelectedLayersAlpha: function(alpha) {
-    var layer, id, layerAlphas;
-    
-    alpha = Math.fround(alpha);
-    
-    if (alpha >= 0.0 && alpha <= 1.0 && Tegaki.selectedLayers.size > 0) {
-      layerAlphas = [];
-      
-      for (id of Tegaki.selectedLayers) {
-        if (layer = TegakiLayers.getLayerById(id)) {
-          layerAlphas.push([layer.id, layer.alpha]);
-          TegakiLayers.setLayerAlpha(layer, alpha);
-        }
-      }
-      
-      TegakiUI.updateLayerAlphaOpt();
-      
-      TegakiHistory.push(new TegakiHistoryActions.SetLayersAlpha(layerAlphas, alpha));
-      
-      Tegaki.recordEvent(TegakiEventSetSelectedLayersAlpha, performance.now(), alpha);
-    }
-  },
-  
-  onLayerNameChangeClick: function(e) {
-    var id, name, layer;
-    
-    id = +this.getAttribute('data-id');
-    
-    layer = TegakiLayers.getLayerById(id);
-    
-    if (!layer) {
-      return;
-    }
-    
-    if (name = prompt(undefined, layer.name)) {
-      Tegaki.setLayerName(id, name);
-    }
-  },
-  
-  setLayerName: function(id, name) {
-    var oldName, layer;
-    
-    name = name.trim().slice(0, 25);
-    
-    layer = TegakiLayers.getLayerById(id);
-    
-    if (!layer || !name || name === layer.name) {
-      return;
-    }
-    
-    oldName = layer.name;
-    
-    layer.name = name;
-    
-    TegakiUI.updateLayerName(layer);
-    
-    TegakiHistory.push(new TegakiHistoryActions.SetLayerName(id, oldName, name));
-    
-    Tegaki.recordEvent(TegakiEventHistoryDummy, performance.now());
-  },
-  
-  onLayerAddClick: function() {
-    Tegaki.addLayer();
-  },
-  
-  addLayer: function() {
-    var action;
-    
-    if (Tegaki.layers.length >= Tegaki.maxLayers) {
-      TegakiUI.printMsg(TegakiStrings.tooManyLayers);
-      return;
-    }
-    
-    TegakiHistory.push(action = TegakiLayers.addLayer());
-    TegakiLayers.setActiveLayer(action.aLayerIdAfter);
-    Tegaki.recordEvent(TegakiEventAddLayer, performance.now());
-  },
-  
-  onLayerDeleteClick: function() {
-    Tegaki.deleteSelectedLayers();
-  },
-  
-  deleteSelectedLayers: function() {
-    var action, layerSet;
-    
-    layerSet = Tegaki.selectedLayers;
-    
-    if (layerSet.size === Tegaki.layers.length) {
-      return;
-    }
-    
-    if (!layerSet.size || Tegaki.layers.length < 2) {
-      return;
-    }
-    
-    TegakiHistory.push(action = TegakiLayers.deleteLayers(layerSet));
-    TegakiLayers.selectedLayersClear();
-    TegakiLayers.setActiveLayer(action.aLayerIdAfter);
-    Tegaki.recordEvent(TegakiEventDeleteLayers, performance.now());
-  },
-  
-  onLayerToggleVisibilityClick: function() {
-    Tegaki.toggleLayerVisibility(+this.getAttribute('data-id'));
-  },
-  
-  toggleLayerVisibility: function(id) {
-    var layer = TegakiLayers.getLayerById(id);
-    TegakiLayers.setLayerVisibility(layer, !layer.visible);
-    Tegaki.recordEvent(TegakiEventToggleLayerVisibility, performance.now(), id);
-  },
-  
-  onMergeLayersClick: function() {
-    Tegaki.mergeSelectedLayers();
-  },
-  
-  mergeSelectedLayers: function() {
-    var action;
-    
-    if (Tegaki.selectedLayers.size) {
-      if (action = TegakiLayers.mergeLayers(Tegaki.selectedLayers)) {
-        TegakiHistory.push(action);
-        TegakiLayers.setActiveLayer(action.aLayerIdAfter);
-        Tegaki.recordEvent(TegakiEventMergeLayers, performance.now());
-      }
-    }
-  },
-  
-  onMoveLayerClick: function(e) {
-    var belowPos, up;
-    
-    if (!Tegaki.selectedLayers.size) {
-      return;
-    }
-    
-    up = e.target.hasAttribute('data-up');
-    
-    belowPos = TegakiLayers.getSelectedEdgeLayerPos(up);
-    
-    if (belowPos < 0) {
-      return;
-    }
-    
-    if (up) {
-      belowPos += 2;
-    }
-    else if (belowPos >= 1) {
-      belowPos--;
-    }
-    
-    Tegaki.moveSelectedLayers(belowPos);
-  },
-  
-  moveSelectedLayers: function(belowPos) {
-    TegakiHistory.push(TegakiLayers.moveLayers(Tegaki.selectedLayers, belowPos));
-    Tegaki.recordEvent(TegakiEventMoveLayers, performance.now(), belowPos);
-  },
-  
-  onToolClick: function() {
-    Tegaki.setTool(this.getAttribute('data-tool'));
-  },
-  
-  onToolChanged: function(tool) {
-    var el;
-    
-    Tegaki.tool = tool;
-    
-    if (el = $T.cls('tegaki-tool-active')[0]) {
-      el.classList.remove('tegaki-tool-active');
-    }
-    
-    $T.id('tegaki-tool-btn-' + tool.name).classList.add('tegaki-tool-active');
-    
-    Tegaki.recordEvent(TegakiEventSetTool, performance.now(), Tegaki.tool.id);
-    
-    TegakiUI.onToolChanged();
-    Tegaki.updateCursorStatus();
-  },
-  
-  onLayerStackChanged: function() {},
-  
-  onOpenFileSelected: function() {
-    var img;
-    
-    if (this.files && this.files[0]) {
-      img = new Image();
-      img.onload = Tegaki.onOpenImageLoaded;
-      img.onerror = Tegaki.onOpenImageError;
-      
-      img.src = URL.createObjectURL(this.files[0]);
-    }
-  },
-  
-  onOpenImageLoaded: function() {
-    var tmp = {}, self = Tegaki;
-    
-    self.hasCustomCanvas = true;
-    
-    self.copyContextState(self.activeLayer.ctx, tmp);
-    self.resizeCanvas(this.naturalWidth, this.naturalHeight);
-    self.activeLayer.ctx.drawImage(this, 0, 0);
-    TegakiLayers.syncLayerImageData(self.activeLayer);
-    self.copyContextState(tmp, self.activeLayer.ctx);
-    
-    self.setZoom(0);
-    
-    TegakiHistory.clear();
-    
-    TegakiUI.updateLayerPreviewSize(true);
-    
-    self.startTimeStamp = Date.now();
-    
-    if (self.saveReplay) {
-      self.replayRecorder.stop();
-      self.replayRecorder = null;
-      self.saveReplay = false;
-      TegakiUI.setRecordingStatus(false);
-    }
-  },
-  
-  onOpenImageError: function() {
-    TegakiUI.printMsg(TegakiStrings.errorLoadImage);
-  },
-  
-  resizeCanvas: function(width, height) {
-    Tegaki.baseWidth = width;
-    Tegaki.baseHeight = height;
-    
-    Tegaki.createBuffers();
-    
-    Tegaki.canvas.width = width;
-    Tegaki.canvas.height = height;
-    
-    Tegaki.ctx.fillStyle = Tegaki.bgColor;
-    Tegaki.ctx.fillRect(0, 0, width, height);
-    
-    Tegaki.activeLayer = null;
-    
-    Tegaki.resetLayers();
-    
-    Tegaki.updateLayersCntSize();
-    Tegaki.updatePosOffset();
-    TegakiCursor.updateCanvasSize();
-  },
-  
-  copyContextState: function(src, dest) {
-    var i, p, props = [
-      'lineCap', 'lineJoin', 'strokeStyle', 'fillStyle', 'globalAlpha',
-      'lineWidth', 'globalCompositeOperation'
-    ];
-    
-    for (i = 0; p = props[i]; ++i) {
-      dest[p] = src[p];
-    }
-  },
-  
-  updateCursorStatus: function() {
-    if (!Tegaki.tool.noCursor && Tegaki.tool.size > 1) {
-      Tegaki.cursor = TegakiCursor.generate(Tegaki.tool.size);
-    }
-    else {
-      Tegaki.cursor = false;
-      TegakiCursor.clear();
-    }
-  },
-  
-  updatePosOffset: function() {
-    var aabb = Tegaki.canvas.getBoundingClientRect();
-    
-    Tegaki.offsetX = aabb.left + window.pageXOffset
-      + Tegaki.canvasCnt.scrollLeft + Tegaki.layersCnt.scrollLeft;
-    Tegaki.offsetY = aabb.top + window.pageYOffset
-      + Tegaki.canvasCnt.scrollTop + Tegaki.layersCnt.scrollTop;
-  },
-  
-  getScrollbarSizes: function() {
-    return [
-      Tegaki.canvasCnt.offsetWidth - Tegaki.canvasCnt.clientWidth,
-      Tegaki.canvasCnt.offsetHeight - Tegaki.canvasCnt.clientHeight
-    ];
-  },
-  
-  isScrollbarClick: function(e) {
-    var [ sbwh, scbv ] = Tegaki.getScrollbarSizes();
+// ==UserScript==
+// @name         relax is okay script - Star & Outlier Edition
+// @namespace    4chan-gradio-client
+// @match        https://*.4chan.org/*
+// @grant        unsafeWindow
+// @grant        GM_xmlhttpRequest
+// @run-at       document-end
+// @version      23.2
+// ==/UserScript==
 
-    if (sbwh > 0
-      && e.clientX >= Tegaki.canvasCnt.offsetLeft + Tegaki.canvasCnt.clientWidth
-      && e.clientX <= Tegaki.canvasCnt.offsetLeft + Tegaki.canvasCnt.clientWidth
-        + sbwh) {
-      return true;
-    }
-    
-    if (scbv > 0
-      && e.clientY >= Tegaki.canvasCnt.offsetTop + Tegaki.canvasCnt.clientHeight
-      && e.clientY <= Tegaki.canvasCnt.offsetTop + Tegaki.canvasCnt.clientHeight
-        + sbwh) {
-      return true;
-    }
-    
-    return false;
-  },
-  
-  onPointerMove: function(e) {
-    var events, x, y, tool, ts, p;
-    
-    if (Tegaki.cursor) {
-      TegakiCursor.render(e.clientX, e.clientY);
-    }
-    
-    if (e.mozInputSource !== undefined) {
-      // Firefox thing where mouse events fire for no reason when the pointer is a pen
-      if (Tegaki.activePointerIsPen && e.pointerType === 'mouse') {
-        return;
-      }
-    }
-    else {
-      // Webkit thing where a pointermove event is fired at pointerdown location after a pointerup
-      if (Tegaki.activePointerId !== e.pointerId) {
-        Tegaki.activePointerId = e.pointerId;
-        return;
-      }
-    }
-    
-    if (Tegaki.isPainting) {
-      tool = Tegaki.tool;
-      
-      if (Tegaki.activePointerIsPen && e.getCoalescedEvents) {
-        events = e.getCoalescedEvents();
-        
-        ts = e.timeStamp;
-        
-        for (e of events) {
-          x = Tegaki.getPointerPos(e, 0);
-          y = Tegaki.getPointerPos(e, 1);
-          
-          if (!tool.enabledDynamics()) {
-            Tegaki.recordEvent(TegakiEventDrawNoP, ts, x, y);
-          }
-          else {
-            p = TegakiPressure.toShort(e.pressure);
-            TegakiPressure.push(p);
-            Tegaki.recordEvent(TegakiEventDraw, ts, x, y, p);
-          }
-          
-          tool.draw(x, y);
-        }
-      }
-      else {
-        x = Tegaki.getPointerPos(e, 0);
-        y = Tegaki.getPointerPos(e, 1);
-        p = TegakiPressure.toShort(e.pressure);
-        Tegaki.recordEvent(TegakiEventDraw, e.timeStamp, x, y, p);
-        TegakiPressure.push(p);
-        tool.draw(x, y);
-      }
-    }
-    else {
-      x = Tegaki.getPointerPos(e, 0);
-      y = Tegaki.getPointerPos(e, 1);
-    }
-  },
-  
-  onPointerDown: function(e) {
-    var x, y, tool, p;
-    
-    if (Tegaki.cursor) {
-      TegakiCursor.render(e.clientX, e.clientY);
-    }
-    
-    if (Tegaki.isScrollbarClick(e)) {
-      return;
-    }
-    
-    Tegaki.activePointerId = e.pointerId;
-    
-    Tegaki.activePointerIsPen = e.pointerType === 'pen';
-    
-    if (Tegaki.activeLayer === null) {
-      if (e.target.parentNode === Tegaki.layersCnt) {
-        TegakiUI.printMsg(TegakiStrings.noActiveLayer);
-      }
-      
-      return;
-    }
-    
-    if (!TegakiLayers.getActiveLayer().visible) {
-      if (e.target.parentNode === Tegaki.layersCnt) {
-        TegakiUI.printMsg(TegakiStrings.hiddenActiveLayer);
-      }
-      
-      return;
-    }
-    
-    x = Tegaki.getPointerPos(e, 0);
-    y = Tegaki.getPointerPos(e, 1);
-    
-    if (e.button === 2 || e.altKey) {
-      e.preventDefault();
-      
-      Tegaki.isPainting = false;
-      
-      Tegaki.tools.pipette.draw(x, y);
-    }
-    else if (e.button === 0) {
-      e.preventDefault();
-      
-      tool = Tegaki.tool;
+const CONFIG = Object.freeze({
+    GRADIO: Object.freeze({
+        SERVER_URL: 'https://jihadist324r-4chanopenncvsolver1.hf.space',// CRNN based solver 
+        BATCH_ENDPOINT: '/api/batch',
+        OUTLIER_ENDPOINT: '/api/outlier',
+        DIE_ENDPOINT: '/wasm/die/batch',
+        TIMEOUT: 20000,
+        RETRY_ATTEMPTS: 3,
+        RETRY_DELAY: 1000
+    }),
+    UI: Object.freeze({
+        WIDTH: 600,
+        SHOW_PANEL: true, // Set to false to disable the floating display
+        COLORS: Object.freeze({
+            PRIMARY: '#007acc',
+            PREDICT: '#ff3e3e',
+            BG_DARK: '#1e1e1e',
+            BG_HEADER: '#252526',
+            BG_LOG: '#111111',
+            BG_CARD: '#2d2d2d',
+            BG_PREDICTED: '#452121',
+            BORDER: '#333',
+            BORDER_CARD: '#444',
+            TEXT: '#eee',
+            TEXT_MUTED: '#888',
+            TEXT_SUCCESS: '#6a9955',
+            TEXT_LOG: '#cccccc',
+            TEXT_WARN: '#dcdcaa',
+            TEXT_ERROR: '#f44747',
+            TEXT_INFO: '#569cd6'
+        })
+    }),
+    TIMING: Object.freeze({
+        HOOK_RETRY: 250,
+        UPDATE_DELAY: 150,
+        AUTO_SOLVE_DELAY: 80
+    }),
+    LOGGING: Object.freeze({
+        MAX_UI_LINES: 50,
+        ENABLED: true,
+        LOG_RAW_RESPONSE: true
+    }),
+    AUTO_SOLVE: true,
+    AUTO_SUBMIT: true
+});
 
-      if (!tool.enabledDynamics()) {
-        Tegaki.recordEvent(TegakiEventDrawStartNoP, e.timeStamp, x, y);
-      }
-      else {
-        p = TegakiPressure.toShort(e.pressure);
-        TegakiPressure.push(p);
-        Tegaki.recordEvent(TegakiEventDrawStart, e.timeStamp, x, y, p);
-      }
-      
-      Tegaki.isPainting = true;
-      
-      TegakiHistory.pendingAction = new TegakiHistoryActions.Draw(
-        Tegaki.activeLayer.id
-      );
-      
-      TegakiHistory.pendingAction.addCanvasState(Tegaki.activeLayer.imageData, 0);
-      
-      tool.start(x, y);
+// =============================================================================
+// CONSULA SYSTEM
+// =============================================================================
+
+class Consula {
+    static #terminal = null;
+
+    static setTerminal(element) {
+        this.#terminal = element;
     }
-  },
-  
-  onPointerUp: function(e) {
-    Tegaki.activePointerId = e.pointerId;
-    
-    Tegaki.activePointerIsPen = false;
-    
-    if (Tegaki.isPainting) {
-      Tegaki.recordEvent(TegakiEventDrawCommit, e.timeStamp);
-      Tegaki.tool.commit();
-      TegakiUI.updateLayerPreview(Tegaki.activeLayer);
-      TegakiHistory.pendingAction.addCanvasState(Tegaki.activeLayer.imageData, 1);
-      TegakiHistory.push(TegakiHistory.pendingAction);
-      Tegaki.isPainting = false;
+
+    static #timestamp() {
+        const d = new Date();
+        const hrs = d.getHours().toString().padStart(2, '0');
+        const min = d.getMinutes().toString().padStart(2, '0');
+        const sec = d.getSeconds().toString().padStart(2, '0');
+        const ms = d.getMilliseconds().toString().padStart(3, '0');
+        return `${hrs}:${min}:${sec}.${ms}`;
     }
-  },
-  
-  onPointerOut: function(e) {
-    TegakiCursor.clearAll();
-  },
-  
-  onDummy: function(e) {
-    e.preventDefault();
-    e.stopPropagation();
-  },
-  
-  recordEvent(klass, ...args) {
-    if (Tegaki.replayRecorder) {
-      Tegaki.replayRecorder.push(new klass(...args));
+
+    static #print(level, message, color) {
+        if (!CONFIG.LOGGING.ENABLED) return;
+        const ts = this.#timestamp();
+
+        console.log(
+            `%c[Consula] [${ts}] ${message}`,
+            `color: ${color}; font-weight: bold;`
+        );
+
+        if (this.#terminal) {
+            const entry = DOM.create('div', {
+                className: 'log-entry',
+                html: `<span style="color:#666">[${ts}]</span> <span style="color:${color}">${message}</span>`
+            });
+            this.#terminal.appendChild(entry);
+            this.#terminal.scrollTop = this.#terminal.scrollHeight;
+
+            while (this.#terminal.childElementCount > CONFIG.LOGGING.MAX_UI_LINES) {
+                this.#terminal.removeChild(this.#terminal.firstChild);
+            }
+        }
     }
-  }
+
+    static info(msg) { this.#print('INFO', msg, CONFIG.UI.COLORS.TEXT_INFO); }
+    static success(msg) { this.#print('SUCCESS', msg, CONFIG.UI.COLORS.TEXT_SUCCESS); }
+    static warn(msg) { this.#print('WARN', msg, CONFIG.UI.COLORS.TEXT_WARN); }
+    static error(msg) { this.#print('ERROR', msg, CONFIG.UI.COLORS.TEXT_ERROR); }
+    static prompt(msg) { this.#print('PROMPT', `>>> ${msg}`, '#d4d4d4'); }
+    static debug(msg) { this.#print('DEBUG', msg, '#9cdcfe'); }
+}
+
+// =============================================================================
+// GRADIO CLIENT
+// =============================================================================
+
+class GradioClient {
+    async analyze(base64Images, endpoint) {
+        const url = `${CONFIG.GRADIO.SERVER_URL}${endpoint}`;
+        const cleanImages = base64Images.map(img => {
+            return img.includes(',') ? img : `data:image/jpeg;base64,${img}`;
+        });
+
+        Consula.info(`Calling API: ${endpoint}...`);
+        const startTime = performance.now();
+
+        return new Promise((resolve, reject) => {
+            GM_xmlhttpRequest({
+                method: 'POST',
+                url: url,
+                headers: { 'Content-Type': 'application/json' },
+                data: JSON.stringify({ images: cleanImages }),
+                timeout: CONFIG.GRADIO.TIMEOUT,
+                onload: (res) => {
+                    if (res.status !== 200) {
+                        return reject(new Error(`HTTP ${res.status}`));
+                    }
+                    try {
+                        const data = JSON.parse(res.responseText);
+                        const duration = (performance.now() - startTime).toFixed(0);
+                        Consula.success(`Received in ${duration}ms`);
+
+                        if (CONFIG.LOGGING.LOG_RAW_RESPONSE) {
+                            Consula.debug(`Raw Data: ${JSON.stringify(data).substring(0, 200)}...`);
+                        }
+
+                        resolve(data);
+                    } catch (e) {
+                        reject(new Error('JSON Parse Error'));
+                    }
+                },
+                onerror: () => reject(new Error('Network Error')),
+                ontimeout: () => reject(new Error('Timeout'))
+            });
+        });
+    }
+}
+
+// =============================================================================
+// DOM UTILITIES & PARSER
+// =============================================================================
+
+const DOM = {
+    create(tag, attrs = {}, children = []) {
+        const el = document.createElement(tag);
+        for (const [k, v] of Object.entries(attrs)) {
+            if (k === 'className') {
+                el.className = v;
+            } else if (k === 'style' && typeof v === 'object') {
+                Object.assign(el.style, v);
+            } else if (k === 'text') {
+                el.textContent = v;
+            } else if (k === 'html') {
+                el.innerHTML = v;
+            } else if (k.startsWith('on')) {
+                el.addEventListener(k.slice(2).toLowerCase(), v);
+            } else {
+                el.setAttribute(k, v);
+            }
+        }
+        children.forEach(c => {
+            if (c) {
+                el.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+            }
+        });
+        return el;
+    },
+    $(id) {
+        return document.getElementById(id);
+    }
 };
+
+class InstructionParser {
+    static parse(html) {
+        const unescaped = html.replace(/\\\//g, '/');
+        const doc = new DOMParser().parseFromString(unescaped, 'text/html');
+
+        doc.querySelectorAll('*').forEach(el => {
+            const style = (el.getAttribute('style') || '').replace(/\s/g, '');
+            const isHidden = style.includes('opacity:0') ||
+                             style.includes('visibility:hidden') ||
+                             (style.includes('display:none') && !style.includes('nnone'));
+            if (isHidden) {
+                el.remove();
+            }
+        });
+
+        const text = doc.body.textContent.toLowerCase().replace(/\s+/g, ' ').trim();
+
+        let type = 'UNKNOWN';
+        let target = 0;
+        let keyword = 'empty';
+
+        if (text.includes('4 spikes')) keyword = 'shuriken';
+        else if (text.includes('5 spikes')) keyword = 'pentagram';
+        else if (text.includes('6 spikes')) keyword = 'hexragram';
+        else if (text.includes('7 spikes')) keyword = 'star7';
+        else if (text.includes('8 spikes')) keyword = 'star8';
+        else if (text.includes('dotted')) keyword = 'dotted dice';
+        else if (text.includes('empty')) keyword = 'empty dice';
+        else if (text.includes('dice') || text.includes('pie') || text.includes('pip')) keyword = 'dice';
+
+        if (text.includes('highest') || text.includes('most') || text.includes('maximum')) {
+            type = 'MAX';
+        } else if (text.includes('exactly')) {
+            type = 'EXACT';
+            const m = text.match(/exactly\s*(\d+)/) || html.match(/>\s*(\d+)\s*</);
+            if (m) target = parseInt(m[1], 10);
+        } else if (text.includes('pair') || text.includes('not like the others') || text.includes('odd one out')) {
+            type = 'OUTLIER';
+        }
+
+        Consula.info(`Parser: [Key:${keyword}] [Mode:${type}] [Target:${target}]`);
+        return { type, target, keyword, cleanText: text };
+    }
+}
+
+// =============================================================================
+// CONSULA PANEL
+// =============================================================================
+
+class Panel {
+    constructor() {
+        this.root = null;
+        this.els = {};
+        this.isVisible = false;
+    }
+
+    init() {
+        if (!CONFIG.UI.SHOW_PANEL) return;
+
+        const { WIDTH, COLORS: C } = CONFIG.UI;
+        document.head.appendChild(DOM.create('style', { html: `
+            #consula-root {
+                position: fixed; top: 40px; right: 20px; width: ${WIDTH}px;
+                background: ${C.BG_DARK}; border: 1px solid ${C.BORDER};
+                border-top: 5px solid ${C.PRIMARY}; box-shadow: 0 15px 40px rgba(0,0,0,0.9);
+                z-index: 2147483647; font-family: 'Segoe UI', sans-serif; color: ${C.TEXT}; display: none;
+                border-radius: 8px; overflow: hidden;
+            }
+            .consula-header {
+                background: ${C.BG_HEADER}; padding: 12px 16px; cursor: move;
+                display: flex; justify-content: space-between; font-size: 14px;
+                font-weight: bold; border-bottom: 1px solid ${C.BORDER}; user-select: none;
+            }
+            .consula-body { padding: 20px; }
+            .consula-log-container {
+                background: ${C.BG_LOG}; border: 1px solid ${C.BORDER_CARD};
+                margin-bottom: 15px; height: 160px; overflow-y: auto;
+                padding: 10px; font-size: 12px; line-height: 1.4;
+            }
+            .log-entry { margin-bottom: 4px; border-bottom: 1px solid #222; padding-bottom: 4px; }
+            .consula-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+            .consula-card {
+                background: ${C.BG_CARD}; border: 3px solid ${C.BORDER_CARD};
+                padding: 5px; cursor: pointer; position: relative; border-radius: 6px;
+            }
+            .consula-card img { width: 100%; border-radius: 4px; display: block; }
+            .consula-card.predicted { border-color: ${C.PREDICT}; background: ${C.BG_PREDICTED}; }
+            .consula-badge {
+                position: absolute; top: -10px; left: 50%; transform: translateX(-50%);
+                background: ${C.PREDICT}; color: white; font-size: 10px; padding: 2px 8px;
+                border-radius: 10px; z-index: 10; font-weight: bold;
+            }
+            .consula-count { font-size: 12px; text-align: center; margin-top: 5px; font-weight: bold; }
+            .consula-status {
+                margin-top: 15px; font-size: 12px; color: ${C.TEXT_MUTED};
+                display: flex; justify-content: space-between; border-top: 1px solid ${C.BORDER};
+                padding-top: 10px;
+            }
+        `}));
+
+        this.root = DOM.create('div', { id: 'consula-root' }, [
+            DOM.create('div', { className: 'consula-header', id: 'consula-hdr' }, [
+                DOM.create('span', { text: 'CONSULA ANALYZER V23.2' }),
+                DOM.create('span', {
+                    text: '[X]',
+                    style: { cursor: 'pointer' },
+                    onclick: () => this.hide()
+                })
+            ]),
+            DOM.create('div', { className: 'consula-body' }, [
+                DOM.create('div', { className: 'consula-log-container', id: 'consula-log' }),
+                DOM.create('div', { className: 'consula-grid', id: 'consula-grid' }),
+                DOM.create('div', { className: 'consula-status' }, [
+                    DOM.create('span', { id: 'consula-logic', text: 'Logic: Ready' }),
+                    DOM.create('span', { id: 'consula-step', text: 'Step: -/-' })
+                ])
+            ])
+        ]);
+
+        document.body.appendChild(this.root);
+        this.els = {
+            log: DOM.$('consula-log'),
+            grid: DOM.$('consula-grid'),
+            logic: DOM.$('consula-logic'),
+            step: DOM.$('consula-step'),
+            hdr: DOM.$('consula-hdr')
+        };
+
+        Consula.setTerminal(this.els.log);
+        this.#setupDragging();
+    }
+
+    #setupDragging() {
+        if (!this.els.hdr) return;
+        let mx = 0, my = 0;
+        this.els.hdr.onmousedown = (e) => {
+            mx = e.clientX;
+            my = e.clientY;
+            document.onmousemove = (e) => {
+                const x = mx - e.clientX;
+                const y = my - e.clientY;
+                mx = e.clientX;
+                my = e.clientY;
+                this.root.style.top = (this.root.offsetTop - y) + "px";
+                this.root.style.left = (this.root.offsetLeft - x) + "px";
+            };
+            document.onmouseup = () => {
+                document.onmousemove = null;
+            };
+        };
+    }
+
+    show() {
+        if (!CONFIG.UI.SHOW_PANEL) return;
+        this.isVisible = true;
+        this.#renderVisibility();
+    }
+
+    hide() {
+        this.isVisible = false;
+        this.#renderVisibility();
+    }
+
+    showConsula() {
+        this.#renderVisibility();
+    }
+
+    #renderVisibility() {
+        if (this.root) {
+            this.root.style.display = (this.isVisible && CONFIG.UI.SHOW_PANEL) ? 'block' : 'none';
+        }
+    }
+
+    clear() {
+        if (this.els.grid) this.els.grid.innerHTML = '';
+    }
+
+    updateStatus(step, total, logicText) {
+        if (this.els.step) this.els.step.textContent = `STEP: ${step}/${total}`;
+        if (this.els.logic) this.els.logic.textContent = `LOGIC: ${logicText}`;
+    }
+}
+
+// =============================================================================
+// CONTROLLER
+// =============================================================================
+
+class CaptchaController {
+    constructor() {
+        this.panel = new Panel();
+        this.api = new GradioClient();
+        this.lastId = null;
+    }
+
+    start() {
+        if (!unsafeWindow.TCaptcha?.setTaskId) {
+            return setTimeout(() => this.start(), CONFIG.TIMING.HOOK_RETRY);
+        }
+        this.panel.init();
+        this.#hook();
+        Consula.success('Consula Controller Hooked');
+    }
+
+    #hook() {
+        const tc = unsafeWindow.TCaptcha;
+        const methods = ['setTaskId', 'setChallenge', 'setTaskItem', 'onNextClick'];
+
+        methods.forEach(m => {
+            if (typeof tc[m] === 'function') {
+                const orig = tc[m];
+                tc[m] = (...args) => {
+                    const res = orig.apply(tc, args);
+                    setTimeout(() => this.#refresh(), CONFIG.TIMING.UPDATE_DELAY);
+                    return res;
+                };
+            }
+        });
+    }
+
+    async #refresh() {
+        const tc = unsafeWindow.TCaptcha;
+        const task = tc?.getCurrentTask?.();
+
+        if (!task) {
+            this.lastId = null;
+            this.panel.hide();
+            this.panel.showConsula();
+            return;
+        }
+
+        const id = `${tc.taskId}-${task.items?.length}-${task.str.length}`;
+        if (this.lastId === id) return;
+        this.lastId = id;
+
+        this.panel.show();
+        this.panel.showConsula();
+        this.panel.clear();
+
+        const logic = InstructionParser.parse(task.str);
+        Consula.prompt(logic.cleanText);
+        this.panel.updateStatus((tc.taskId || 0) + 1, tc.tasks.length, `${logic.type}`);
+
+        try {
+            let processedResults = [];
+
+            if (logic.type === 'OUTLIER') {
+                const data = await this.api.analyze(task.items, CONFIG.GRADIO.OUTLIER_ENDPOINT);
+                processedResults = (data.results || []).map(r => ({
+                    score: r.outlier_score,
+                    isWinner: r.index === data.outlier_index,
+                    label: `Score: ${r.outlier_score.toFixed(3)}`
+                }));
+            } else if (logic.keyword === 'dice') {
+                const data = await this.api.analyze(task.items, CONFIG.GRADIO.DIE_ENDPOINT);
+                const counts = data.results.map(r => r.pips || 0);
+
+                let winnerIdx = -1;
+                if (logic.type === 'MAX') {
+                    winnerIdx = counts.indexOf(Math.max(...counts));
+                } else if (logic.type === 'EXACT') {
+                    let minDiff = Infinity;
+                    counts.forEach((c, i) => {
+                        const diff = Math.abs(c - logic.target);
+                        if (diff < minDiff) {
+                            minDiff = diff;
+                            winnerIdx = i;
+                        }
+                    });
+                }
+
+                processedResults = counts.map((c, i) => ({
+                    count: c,
+                    isWinner: i === winnerIdx,
+                    label: `Pips: ${c}`
+                }));
+            } else {
+                const data = await this.api.analyze(task.items, CONFIG.GRADIO.BATCH_ENDPOINT);
+                const results = data.results || [];
+
+                const counts = results.map((r, idx) => {
+                    const filtered = (r.detections || []).filter(d => d.class === logic.keyword);
+                    if (CONFIG.LOGGING.LOG_RAW_RESPONSE) {
+                        const classesFound = (r.detections || []).map(d => d.class).join(', ');
+                        Consula.debug(`Img ${idx} detections: [${classesFound || 'None'}]`);
+                    }
+                    return filtered.length;
+                });
+
+                let winnerIdx = -1;
+                if (logic.type === 'MAX') {
+                    winnerIdx = counts.indexOf(Math.max(...counts));
+                } else if (logic.type === 'EXACT') {
+                    let minDiff = Infinity;
+                    counts.forEach((c, i) => {
+                        const diff = Math.abs(c - logic.target);
+                        if (diff < minDiff) {
+                            minDiff = diff;
+                            winnerIdx = i;
+                        }
+                    });
+                }
+
+                processedResults = counts.map((c, i) => ({
+                    count: c,
+                    isWinner: i === winnerIdx,
+                    label: `${logic.keyword}: ${c}`
+                }));
+            }
+
+            this.#render(tc, task.items, processedResults);
+        } catch (e) {
+            Consula.error(`Analysis Failed: ${e.message}`);
+        }
+    }
+
+    #render(tc, items, results) {
+        const winnerIdx = results.findIndex(r => r.isWinner);
+
+        if (CONFIG.UI.SHOW_PANEL) {
+            items.forEach((b64, i) => {
+                const res = results[i];
+                const card = DOM.create('div', {
+                    className: `consula-card ${res.isWinner ? 'predicted' : ''}`,
+                    onclick: () => {
+                        this.#applyAction(tc, i);
+                        tc.onNextClick();
+                    }
+                }, [
+                    DOM.create('img', { src: b64.includes(',') ? b64 : `data:image/png;base64,${b64}` }),
+                    res.isWinner ? DOM.create('div', { className: 'consula-badge', text: 'MATCH' }) : null,
+                    DOM.create('div', { className: 'consula-count', text: res.label })
+                ]);
+                this.panel.els.grid.appendChild(card);
+            });
+        }
+
+        if (CONFIG.AUTO_SOLVE && winnerIdx !== -1) {
+            setTimeout(() => {
+                this.#applyAction(tc, winnerIdx);
+                if (CONFIG.AUTO_SUBMIT) tc.onNextClick();
+            }, CONFIG.TIMING.AUTO_SOLVE_DELAY);
+        }
+    }
+
+    #applyAction(tc, idx) {
+        if (!tc.sliderNode) return;
+        tc.sliderNode.value = idx + 1;
+        tc.sliderNode.dispatchEvent(new Event('input', { bubbles: true }));
+        tc.sliderNode.dispatchEvent(new Event('change', { bubbles: true }));
+        Consula.info(`Slider set to ${idx + 1}`);
+    }
+}
+
+new CaptchaController().start();
