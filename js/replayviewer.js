@@ -392,7 +392,9 @@ class TegakiReplayViewer {
     
     this.readHeader(r);
     
-    data = this.decompressData(r);
+    data = this.compressed
+      ? this.decompressData(r)
+      : new Uint8Array(r.buf.slice(r.pos, r.pos + this.dataSize));
     
     r = new TegakiBinReader(data.buffer);
     

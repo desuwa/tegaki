@@ -214,9 +214,10 @@ class TegakiReplayRecorder {
     
     this.writeEventStack(w);
     
-    compData = this.compressData(w);
-    //compData = new Uint8Array(data.slice(0));
-    
+    compData = this.compressed
+      ? this.compressData(w)
+      : new Uint8Array(w.buf);
+
     w = new TegakiBinWriter(new ArrayBuffer(headerSize + compData.length));
     
     this.writeHeader(w, dataSize);
