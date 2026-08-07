@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Tegaki</title>
+  <link rel="stylesheet" href="./css/tegaki.css">
+  <script src="./js/tegaki.js"></script>
+</head>
+<body>
+<script type="text/javascript">
+  function onTegakiDone (blob) {
+      var replay = Tegaki.replayRecorder.toBlob();
+      var urlObject = URL.createObjectURL(replay);
+      var link = document.createElement('a');
+      link.href = urlObject;
+      link.download = 'replay.tgkr';
+      link.click();
+      }
+
+  Tegaki.open({
+    width: 500,
+    height: 500,
+    saveReplay: true,
+    onDone: onTegakiDone
+  });
+</script>
+</body>
+</html>

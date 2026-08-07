@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Play Tegaki Replay</title>
+
+  <link rel="stylesheet" href="./css/tegaki.css">
+  <script src="./js/tegaki.js"></script>
+</head>
+
+<body>
+  <h2>Select a Tegaki replay</h2>
+
+  <input
+    id="replayFile"
+    type="file"
+    accept=".tgkr,.tgk,application/octet-stream"
+  >
+
+  <button id="playButton" type="button">
+    Play replay
+  </button>
+
+  <p id="status"></p>
+
+  <script>
+    const fileInput = document.getElementById('replayFile');
+    const playButton = document.getElementById('playButton');
+    const status = document.getElementById('status');
+
+    playButton.addEventListener('click', function () {
+      const file = fileInput.files[0];
+
+      if (!file) {
+        status.textContent = 'Please select a .tgkr replay file first.';
+        return;
+      }
+      const replayURL = URL.createObjectURL(file);
+
+      status.textContent = 'Loading replay...';
+
+      Tegaki.open({
+        replayMode: true,
+        replayURL: replayURL
+      });
+    });
+  </script>
+</body>
+</html>
